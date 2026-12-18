@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How inference engines work</title>
+<meta name="claude:search" content="An illustrated explainer of LLM inference engines: the theory of autoregressive decoding, the KV cache, the roofline model of GPU hardware, and the design of an engine's scheduler, paged KV cache and model runner. It opens with an interactive picture of one decode step on an 8 GB GPU, showing memory-read time against maths time as you change the number of users and the context length. Also known as LLM serving, vLLM-style engine internals, or a guide to prefill and decode.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400&display=swap">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1a1a19);--ink:light-dark(#111,#ececea);--plane:light-dark(#d8d8d4,#2c2c2a);--mute:light-dark(#55554f,#a6a6a0);--acc:#ffe600}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.alt{background:var(--plane)}
+h1{font-size:clamp(32px,4.4vw,50px);line-height:1.05;font-weight:500;margin:0 0 14px;letter-spacing:-.01em}
+h2{font-size:clamp(26px,3vw,36px);line-height:1.1;font-weight:500;margin:0 0 18px}
+h3{font-size:19px;font-weight:700;margin:30px 0 8px}
+p,li{max-width:70ch}
+a{color:inherit;text-underline-offset:3px}
+.lede{font-size:clamp(18px,1.6vw,21px);max-width:58ch;margin:0}
+.mute{color:var(--mute)}
+small,.small{font-size:14px}
+nav.scroll{display:flex;gap:6px 22px;flex-wrap:nowrap;padding:12px 0 0;border-top:1px solid var(--ink);margin-top:26px}
+nav.scroll a{flex:none;text-decoration:none;font-weight:500;padding:8px 0;white-space:nowrap}
+nav.scroll a:hover{text-decoration:underline}
+pre,.scroll{overflow-x:auto}
+code{font:14px/1.5 "JetBrains Mono",ui-monospace,monospace;overflow-wrap:anywhere}
+pre{background:var(--plane);padding:16px 18px;margin:0}
+pre code{overflow-wrap:normal}
+.alt pre{background:var(--bg)}
+.codebox{position:relative;margin:14px 0}
+.codebox button{position:absolute;top:8px;right:8px;font:500 14px "Hanken Grotesk",sans-serif;min-height:36px;padding:4px 12px;background:var(--bg);color:var(--ink);border:1px solid var(--ink);cursor:pointer}
+.alt .codebox button{background:var(--plane)}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px 48px;align-items:start}
+.katex-display{overflow-x:auto;overflow-y:hidden;padding:4px 0}
+figure{margin:22px 0}
+figcaption{font-size:14.5px;color:var(--mute);margin-top:8px;max-width:80ch}
+svg{display:block;max-width:100%;height:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:9px 12px 9px 0;border-bottom:1px solid color-mix(in srgb,var(--ink) 25%,transparent);vertical-align:top}
+th{font-weight:700;border-bottom:1.5px solid var(--ink)}
+td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* instrument */
+.inst{margin-top:30px;border-top:2px solid var(--ink);padding-top:18px}
+h2.ih{margin-bottom:4px}
+.inst>p{margin:6px 0}
+.rowh{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 16px;margin:14px 0 4px}
+.rowh span{font-variant-numeric:tabular-nums}
+.track{display:flex;height:30px;background:var(--plane)}
+.axis{display:flex;justify-content:space-between;font-size:13px;color:var(--mute)}
+.verdict{font-size:19px;font-weight:700;margin:10px 0 0}
+.toks{display:flex;flex-wrap:wrap;gap:3px}
+.toks i{width:12px;height:12px;background:var(--acc);border:1px solid var(--ink)}
+.seg{height:100%;transition:width .25s}
+.seg.w{background:var(--ink)}
+.seg.k{background:repeating-linear-gradient(135deg,var(--ink) 0 2px,transparent 2px 7px)}
+.seg.r{background:color-mix(in srgb,var(--ink) 30%,transparent)}
+.seg.m{background:var(--acc);border:1px solid var(--ink);min-width:3px}
+.membar{display:flex;height:30px;border:1.5px solid var(--ink)}
+.memlab{display:flex;flex-wrap:wrap;gap:4px 20px;font-size:14px;margin-top:6px}
+.ctl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:8px 40px;margin-top:12px}
+.ctl label{display:flex;justify-content:space-between;font-weight:500}
+.ctl label output{font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;height:44px;accent-color:var(--ink);margin:0}
+.warn{font-weight:700}
+
+/* paged-cache widget */
+.pg{margin:22px 0 10px}
+.pgbtns{display:flex;flex-wrap:wrap;gap:8px}
+.pg button{font:500 14px "Hanken Grotesk",sans-serif;min-height:44px;padding:4px 14px;background:transparent;color:var(--ink);border:1px solid var(--ink);cursor:pointer}
+.pg button:hover{background:color-mix(in srgb,var(--ink) 12%,transparent)}
+.pg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.pgctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;margin:12px 0}
+.pgctl label{display:flex;align-items:center;gap:10px;font-weight:500;flex:1 1 260px}
+.pgctl input[type=range]{flex:1}
+.pgctl output{font-variant-numeric:tabular-nums;min-width:2ch}
+.pgread{min-height:6.4em;margin:4px 0 14px}
+.pgread p{margin:0 0 6px;max-width:none}
+.pgh{margin:0 0 6px;max-width:none}
+.sw{display:inline-block;width:12px;height:12px;border:1.5px solid var(--ink);margin-right:8px;vertical-align:-1px}
+.sw.A{background:var(--ink)}.sw.B{background:var(--acc)}
+.pgt table{font-size:14.5px}
+.pgt tr.hl td{background:var(--acc);color:#111;font-weight:700}
+.pgt th:first-child,.pgt td:first-child{padding-left:8px}
+.pgpool{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.pgc{border:1.5px solid var(--ink);padding:6px 8px 8px;min-height:68px;display:flex;flex-direction:column;gap:4px;font-size:13.5px}
+.pgc>div:first-child{display:flex;justify-content:space-between}
+.pgc.A{background:var(--ink);color:var(--bg)}
+.pgc.B{background:var(--acc);color:#111;border-color:var(--ink)}
+.pgc.F{border-style:dashed;color:var(--mute);border-color:var(--mute)}
+.pgc.sel{outline:3px solid var(--ink);outline-offset:2px}
+.sl{display:flex;gap:3px;margin-top:auto}
+.sl i{flex:1;height:10px;border:1.5px solid currentColor}
+.sl i.u{background:currentColor}
+.pgc.A .sl i.hl{background:var(--acc);border-color:var(--acc)}
+.pgc.B .sl i.hl{background:var(--ink);border-color:var(--ink)}
+
+/* intensity scale */
+.scale{position:relative;height:100px;margin:40px 0 8px}
+.scale .bar{position:absolute;left:0;right:0;top:44px;height:2px;background:var(--ink)}
+.scale .mem,.scale .cmp{position:absolute;top:78px;font-size:14px}
+.scale .mem{left:0}.scale .cmp{right:0}
+.scale .ridge{position:absolute;top:30px;height:30px;border-left:2px dashed var(--ink)}
+.scale .ridge i{position:absolute;top:-22px;right:8px;font-style:normal;font-size:13px;white-space:nowrap;color:var(--mute)}
+.tick{position:absolute;top:40px;height:10px;border-left:1.5px solid var(--ink)}
+.tick i{position:absolute;top:14px;transform:translateX(-50%);font-style:normal;font-size:13px;color:var(--mute)}
+.dot{position:absolute;top:37px;width:16px;height:16px;margin-left:-8px;border-radius:50%;background:var(--acc);border:1.5px solid var(--ink)}
+.dl{position:absolute;top:8px;font-size:13px;font-weight:700;white-space:nowrap}
+@media (prefers-reduced-motion:reduce){.seg{transition:none}}
+
+/* batching rows */
+.lanes{display:grid;gap:6px;margin:10px 0 4px}
+.lane{display:flex;height:34px}
+.lane span{height:100%;display:flex;align-items:center;padding-left:8px;font-size:14px;font-weight:500;border-right:2px solid var(--bg);overflow:hidden;white-space:nowrap}
+.alt .lane span{border-right-color:var(--plane)}
+.lane .r{background:var(--ink);color:var(--bg)}
+.lane .i{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--ink) 45%,transparent) 0 1.5px,transparent 1.5px 7px)}
+.lane .e{background:transparent}
+.axis{display:flex;justify-content:space-between;font-size:13px;color:var(--mute)}
+
+.steps{list-style:none;padding:0;margin:14px 0;display:grid;gap:0}
+.steps li{display:grid;grid-template-columns:2.2em minmax(0,1fr);gap:12px;padding:12px 0;border-top:1px solid color-mix(in srgb,var(--ink) 25%,transparent);max-width:none}
+.steps li>b:first-child{font-size:22px;font-weight:500;line-height:1.2}
+.hier{display:grid;gap:6px;margin:12px 0}
+.hier div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 16px;padding:10px 14px;background:var(--bg)}
+.hier div:nth-child(2){margin-left:8px}
+.hier div:nth-child(3){margin-left:16px}
+.hier div:nth-child(4){margin-left:24px}
+.hier div:nth-child(5){margin-left:32px}
+.hier b{font-weight:700}
+.hier div span:last-child{flex-basis:100%}
+ol.refs li{margin-bottom:6px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band">
+<div class="wrap">
+<h1>How inference engines work</h1>
+<p class="lede">Generating text is a memory problem, not a maths problem. Each new token makes the GPU re-read every weight in the model, so one user at a time leaves almost all of its arithmetic idle. An inference engine exists to make each read of the weights serve as many tokens as possible, without running out of memory for the KV cache.</p>
+
+<div class="inst" id="inst">
+  <h2 class="ih">One decode step: where does the time go?</h2>
+  <p class="small mute">Each step produces one new token for every user in the batch. Start at 1 user, then drag.</p>
+  <div class="ctl">
+    <div><label for="b">Users served at once <output id="bv">1</output></label><input type="range" id="b" min="0" max="8" step="1" value="0"></div>
+    <div><label for="t">Tokens of context per user <output id="tv">512</output></label><input type="range" id="t" min="0" max="4" step="1" value="2"></div>
+  </div>
+
+  <div class="tl">
+    <div class="rowh"><b>Reading memory</b><span id="o-rd"></span></div>
+    <div class="track"><div class="seg w" id="r-w"></div><div class="seg k" id="r-k"></div></div>
+    <div class="rowh"><b>Doing maths</b><span id="o-ma"></span></div>
+    <div class="track"><div class="seg m" id="r-m"></div></div>
+    <div class="axis"><span>0 ms</span><span id="o-ax"></span></div>
+    <p class="verdict" id="o-v"></p>
+    <div class="rowh"><b>Tokens out of this step</b><span id="o-tk"></span></div>
+    <div class="toks" id="toks" aria-hidden="true"></div>
+  </div>
+
+  <div class="rowh" style="margin-top:28px"><b>8 GB of VRAM: what has to fit</b><span id="l-f"></span></div>
+  <div class="membar" aria-label="GPU memory use">
+    <div class="seg w" id="m-w"></div><div class="seg k" id="m-k"></div><div class="seg r" id="m-r"></div>
+  </div>
+  <div class="memlab"><span>Solid: weights 2.2 GB, shared by everyone</span><span id="l-k"></span><span>Grey: working space, about 0.8 GB</span></div>
+  <p class="small mute">Ideal limits for TinyLlama-1.1B in fp16 on an RTX 3060 Ti: 448 GB/s from memory and about 32 TFLOPS of maths. Reading and maths overlap, so a step takes as long as the longer bar. Real kernels reach perhaps 60 to 80% of these limits.</p>
+</div>
+
+<nav class="scroll" aria-label="Sections">
+<a href="#theory">Theory</a><a href="#model">The model in numbers</a><a href="#hardware">Hardware</a><a href="#design">Engine design</a><a href="#code">Code layout</a><a href="#metrics">Metrics</a><a href="#path">Build path</a><a href="#refs">Reading</a>
+</nav>
+</div>
+</header>
+
+<!-- THEORY -->
+<section class="band alt" id="theory">
+<div class="wrap">
+<h2>Theory: a forward pass per token, and two very different phases</h2>
+<div class="grid2">
+<div>
+<p>A decoder-only model defines a distribution over the next token given everything before it. The probability of a whole sequence factorises as</p>
+$$p(x_1,\dots,x_n)=\prod_{t=1}^{n}p(x_t\mid x_{\lt t}).$$
+<p>Training maximises this likelihood on all positions at once, thanks to the causal mask. Inference has no such shortcut: $x_{t+1}$ can't be computed until $x_t$ has been chosen. So generating $n$ tokens takes $n$ sequential forward passes. That sequential dependence is the root of everything an engine does.</p>
+
+<h3>Choosing the token: sampling</h3>
+<p>The output layer gives logits $z\in\mathbb{R}^{|V|}$. With temperature $\tau$,</p>
+$$p_i=\frac{e^{z_i/\tau}}{\sum_{j}e^{z_j/\tau}}.$$
+<p>As $\tau\to 0$ this becomes greedy argmax; $\tau=1$ is the model's own distribution. Two common truncations run before sampling:</p>
+<ul>
+<li><b>Top-$k$:</b> keep the $k$ largest $p_i$, renormalise.</li>
+<li><b>Top-$p$ (nucleus):</b> keep the smallest set $S$ of tokens, taken in order of probability, with $\sum_{i\in S}p_i\ge p$, then renormalise.</li>
+</ul>
+<p>Sampling is cheap, a few kernels over $|V|$ numbers per sequence, but it runs every step, and it's where per-request settings (temperature, stop strings, max tokens) live.</p>
+</div>
+<div>
+<h3 style="margin-top:0">Why a KV cache is exact, not an approximation</h3>
+<p>Say $t$ tokens exist so far and you want token $t+1$. The step feeds in token $t$, the latest one already chosen. In layer $\ell$ it produces $q_t=x_tW^Q$, $k_t=x_tW^K$, $v_t=x_tW^V$. Because of the causal mask, the keys and values of earlier positions depend only on earlier tokens (see <a href="#why-kv">"Why old keys and values never change"</a> below), so they never change once computed. Store them and append:</p>
+$$K_{1:t}=\begin{bmatrix}K_{1:t-1}\\ k_t\end{bmatrix},\qquad V_{1:t}=\begin{bmatrix}V_{1:t-1}\\ v_t\end{bmatrix}$$
+$$o_t=\operatorname{softmax}\!\left(\frac{q_tK_{1:t}^{\top}}{\sqrt{d_k}}\right)V_{1:t}.$$
+<p>This is row $t$ of the $S$ matrix you built in exercise 1, and only that row. Without the cache, step $t$ would recompute the whole $t\times t$ score matrix, so generating $n$ tokens would cost $O(n^3)$ attention work, and the projections and FFN would be rerun on every old token. With it, step $t$ costs one token's worth of projections and FFN plus $O(t)$ attention.</p>
+<p>The output at position $t$ is what predicts token $t+1$. That new token has no $k$ or $v$ yet: they're computed on the next step, when it's fed in.</p>
+<p>The price is memory: the cache holds a key and a value vector per token, per layer, per KV head, for every live sequence. That memory, not compute, limits how many users an engine can serve at once.</p>
+</div>
+</div>
+
+<div class="grid2">
+<div>
+<h3 id="why-kv">Why old keys and values never change</h3>
+<p>Attention only looks <b>backwards</b>. In "The animal didn't", "animal" may attend to "The", but "The" may not attend to "animal".</p>
+<p>The reason is that the vector at "The" is what predicts the next word. If it could see "animal", training would just read the answer back out, and during generation, where "animal" doesn't exist yet, there would be nothing to read.</p>
+<p>So nothing added later can affect an old token. From layer 2 onwards, a token's key and value are built from its attention output, but that only gathered from itself and earlier tokens. Append "didn't" and the vectors for "The" and "animal" come out identical in every layer, so their cached $k$ and $v$ are still right.</p>
+</div>
+<div>
+<h3>Why the query isn't cached</h3>
+<table>
+<thead><tr><th></th><th>Meaning</th><th>Who uses it</th><th>Cached?</th></tr></thead>
+<tbody>
+<tr><td>$q$</td><td>what I'm looking for</td><td>only its own token, once</td><td>no</td></tr>
+<tr><td>$k$</td><td>who I am</td><td>itself and every later token</td><td>yes</td></tr>
+<tr><td>$v$</td><td>what I hand over</td><td>itself and every later token</td><td>yes</td></tr>
+</tbody>
+</table>
+<p>A token asks its question once and gets its answer; after that its query is never needed again. Its key and value stay in use, because every future token looks back at them, in every layer. Each step therefore computes one new $q$ and compares it with all the stored keys. Hence "KV cache".</p>
+</div>
+</div>
+
+<h3>Prefill and decode</h3>
+<figure>
+<svg viewBox="0 0 900 230" role="img" aria-label="Prefill processes all prompt tokens in one large pass and fills the KV cache; each decode step then processes one token and appends one entry to the cache.">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<line x1="20" y1="190" x2="880" y2="190" marker-end="url(#ar)"/>
+</g>
+<text x="880" y="212" text-anchor="end" font-size="13" fill="currentColor">time</text>
+<rect x="20" y="30" width="260" height="100" fill="currentColor"/>
+<text x="150" y="70" text-anchor="middle" font-size="15" font-weight="700" fill="var(--bg)">Prefill</text>
+<text x="150" y="92" text-anchor="middle" font-size="13" fill="var(--bg)">all L prompt tokens, one pass</text>
+<text x="150" y="110" text-anchor="middle" font-size="13" fill="var(--bg)">matrix × matrix: compute-bound</text>
+<g fill="currentColor">
+<rect x="300" y="100" width="46" height="30"/><rect x="354" y="100" width="46" height="30"/><rect x="408" y="100" width="46" height="30"/><rect x="462" y="100" width="46" height="30"/><rect x="516" y="100" width="46" height="30"/><rect x="570" y="100" width="46" height="30"/><rect x="624" y="100" width="46" height="30"/>
+</g>
+<text x="700" y="120" font-size="13" fill="currentColor">… until EOS or max tokens</text>
+<text x="458" y="88" text-anchor="middle" font-size="13" fill="currentColor">Decode: one token per step, vector × matrix: memory-bound</text>
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="20" y="148" width="260" height="22"/>
+<rect x="20" y="148" width="650" height="22" stroke-dasharray="4 3"/>
+</g>
+<rect x="20" y="148" width="260" height="22" fill="currentColor" opacity=".25"/>
+<g fill="currentColor" opacity=".25"><rect x="300" y="148" width="46" height="22"/><rect x="354" y="148" width="46" height="22"/><rect x="408" y="148" width="46" height="22"/><rect x="462" y="148" width="46" height="22"/><rect x="516" y="148" width="46" height="22"/><rect x="570" y="148" width="46" height="22"/><rect x="624" y="148" width="46" height="22"/></g>
+<text x="690" y="164" font-size="13" fill="currentColor">KV cache: L entries, then +1 per step</text>
+<text x="150" y="20" text-anchor="middle" font-size="13" fill="currentColor">time to first token (TTFT)</text>
+<text x="458" y="20" text-anchor="middle" font-size="13" fill="currentColor">inter-token latency (ITL) per step</text>
+</svg>
+<figcaption>Prefill pushes $L$ tokens through each weight matrix at once, so every byte of weight is used about $L$ times. Decode pushes one token per sequence through the same matrices, so every byte is used once. Same model, same code; opposite bottlenecks.</figcaption>
+</figure>
+</div>
+</section>
+
+<!-- MODEL -->
+<section class="band" id="model">
+<div class="wrap">
+<h2>The model in numbers: what each step reads and computes</h2>
+<div class="grid2">
+<div>
+<p>First, what each symbol means, with TinyLlama's value:</p>
+<table>
+<thead><tr><th>Symbol</th><th>Meaning</th><th>TinyLlama</th></tr></thead>
+<tbody>
+<tr><td>$P$</td><td>number of parameters (weights) in the model</td><td class="n">1.1 billion</td></tr>
+<tr><td>$b$</td><td>bytes used to store one number</td><td class="n">2 (fp16)</td></tr>
+<tr><td>$N$</td><td>number of layers (transformer blocks)</td><td class="n">22</td></tr>
+<tr><td>$d_{\text{model}}$</td><td>length of each token's vector</td><td class="n">2048</td></tr>
+<tr><td>$h$</td><td>query heads per layer</td><td class="n">32</td></tr>
+<tr><td>$h_{\text{kv}}$</td><td>key/value heads per layer</td><td class="n">4</td></tr>
+<tr><td>$d_k$</td><td>length of one head's $q$, $k$ or $v$, equal to $d_{\text{model}}/h$</td><td class="n">64</td></tr>
+<tr><td>$T$</td><td>tokens currently in one user's cache</td><td class="n">grows</td></tr>
+<tr><td>$B$</td><td>users in the batch</td><td class="n">your choice</td></tr>
+</tbody>
+</table>
+<p>A FLOP is one floating-point multiplication or addition.</p>
+
+<h3>Maths for one new token</h3>
+<p><b>Part 1: multiplying by the weights.</b> In each matrix multiplication, every weight is used once per token, for one multiply and one add. That's $2P$ FLOPs.</p>
+<p><b>Part 2: attention against the cache.</b> This uses no weights, so $2P$ doesn't count it. For one head and one cached token:</p>
+<table>
+<thead><tr><th>Operation</th><th>What it is</th><th>FLOPs</th></tr></thead>
+<tbody>
+<tr><td>Score</td><td>$q\cdot k$, a dot product of length $d_k$</td><td class="n">$2d_k$</td></tr>
+<tr><td>Weighted sum</td><td>add $\alpha v$ into the output, where $\alpha$ is that token's softmax weight</td><td class="n">$2d_k$</td></tr>
+</tbody>
+</table>
+<p>That's $4d_k$. Over all $h$ heads it's $4d_kh=4d_{\text{model}}$. Then multiply by the $T$ cached tokens and the $N$ layers. Altogether:</p>
+$$F_{\text{token}}\approx\underbrace{2P}_{\text{weights}}+\underbrace{4\,N\,d_{\text{model}}\,T}_{\text{attention on the cache}}$$
+<p>At $T=512$: $2{,}200$ MFLOP for the weights and $4\times22\times2048\times512\approx92$ MFLOP for the cache, about 4% extra. Only the second part grows as the conversation gets longer.</p>
+
+<h3>Bytes read in one decode step</h3>
+$$R_{\text{step}}=\underbrace{P\,b}_{\text{weights, read once}}+\underbrace{B\,T\,m_{\text{kv}}}_{\text{every user's cache}}$$
+<p>$m_{\text{kv}}$ is the size of the KV cache for one token:</p>
+$$m_{\text{kv}}=\underbrace{2}_{k\text{ and }v}\cdot N\cdot h_{\text{kv}}\cdot d_k\cdot b$$
+<p>For TinyLlama that's $2\cdot22\cdot4\cdot64\cdot2=22{,}528$ bytes, about 22 KB.</p>
+
+</div>
+<div>
+<table class="stack">
+<thead><tr><th>TinyLlama-1.1B</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>FFN width</td><td class="n">5632</td></tr>
+<tr><td>Vocabulary $|V|$</td><td class="n">32,000</td></tr>
+<tr><td>Max context</td><td class="n">2048</td></tr>
+<tr><td>Weights in fp16</td><td class="n">about 2.2 GB</td></tr>
+<tr><td>KV cache, one full 2048-token sequence</td><td class="n">about 46 MB</td></tr>
+</tbody>
+</table>
+<p class="small mute">Configuration from the model's published config.json.</p>
+<h3>Grouped-query attention</h3>
+<p>In grouped-query attention (GQA), each group of $h/h_{\text{kv}}$ query heads shares one key head and one value head. TinyLlama has $h=32$ and $h_{\text{kv}}=4$: an 8× smaller cache than full multi-head attention, at small cost in quality. Multi-query attention is the extreme, $h_{\text{kv}}=1$. This is a model change made for the engine's sake: the cache, not the weights, is what fills memory at scale.</p>
+<h3>The batch-1 ceiling</h3>
+<p>One user, $T=512$: the step reads $2.2\text{ GB}+512\cdot 22.5\text{ KB}\approx 2.21$ GB. At 448 GB/s that takes at least</p>
+$$t_{\text{step}}\ge\frac{2.21\times10^{9}}{448\times10^{9}}\approx 4.9\text{ ms}\;\Rightarrow\;\lesssim 200\text{ tokens/s}.$$
+<p>The maths in that step is about $2.3\times10^{9}$ FLOPs, which the tensor cores could do in 0.07 ms. The GPU spends about 98% of the step waiting for memory.</p>
+</div>
+</div>
+</div>
+</section>
+
+<!-- HARDWARE -->
+<section class="band alt" id="hardware">
+<div class="wrap">
+<h2>Hardware: the roofline decides which optimisation matters</h2>
+<div class="grid2">
+<div>
+<p>Take a kernel (one GPU operation) that does $F$ FLOPs and reads $R$ bytes from memory. The card has two limits:</p>
+<ul>
+<li>$\pi$: peak compute, in FLOPs per second (about 32.4 TFLOP/s here);</li>
+<li>$\beta$: memory bandwidth, in bytes per second (448 GB/s here).</li>
+</ul>
+<p>The maths alone takes at least $F/\pi$ and the reading at least $R/\beta$. They overlap, so the kernel takes as long as the slower of the two:</p>
+$$t\ \ge\ \max\!\left(\frac{F}{\pi},\ \frac{R}{\beta}\right).$$
+<p>Define the kernel's <b>arithmetic intensity</b> $I=F/R$, the FLOPs it does per byte it reads. Which term wins depends on $I$. They're equal when</p>
+$$\frac{F}{\pi}=\frac{R}{\beta}\ \Longrightarrow\ \frac{F}{R}=\frac{\pi}{\beta}=I^{*}\approx\frac{32.4\times10^{12}}{448\times10^{9}}\approx 72\ \text{FLOP/byte}.$$
+<p>$I^*$ is the <b>ridge point</b>, the break-even. A kernel with $I<I^*$ is <b>memory-bound</b>: the compute units finish early and wait for the next bytes. One with $I>I^*$ is <b>compute-bound</b>: the memory system has spare capacity and the maths is the limit.</p>
+<p><b>The aim.</b> $I$ belongs to your <i>program</i>; $I^*$ belongs to the <i>hardware</i>. You want to raise your program's $I$, by doing more maths for each byte it reads, until it reaches $I^*$, where both resources are fully used. Past the ridge, reading fewer bytes gains nothing. A higher ridge isn't better or worse in itself: it only means the chip has more compute for each unit of bandwidth.</p>
+<p><b>Datacentre GPUs have higher ridges</b>: roughly 150 for an A100 and 300 for an H100, against 72 here, because compute has grown faster than memory bandwidth. So a program needs more FLOPs per byte to use those chips fully, and decode, at about 1, wastes an even bigger share of the compute. Raising $I$ is what batching does, which is why large deployments batch so heavily.</p>
+
+<div class="scale" role="img" aria-label="Log scale of FLOPs per byte: decode for one user sits at about 1, the ridge at 72, prefill of a 512-token prompt at about 512.">
+  <div class="bar"></div>
+  <div class="tick" style="left:0"><i style="transform:none">1</i></div>
+  <div class="tick" style="left:33.33%"><i>10</i></div>
+  <div class="tick" style="left:66.67%"><i>100</i></div>
+  <div class="tick" style="left:calc(100% - 1.5px)"><i style="transform:translateX(-100%)">1000</i></div>
+  <div class="ridge" style="left:61.9%"><i>ridge ≈ 72</i></div>
+  <div class="dot" style="left:0"></div><div class="dl" style="left:0">decode, 1 user</div>
+  <div class="dot" style="left:90.3%"></div><div class="dl" style="right:0">prefill</div>
+  <div class="mem">memory-bound</div>
+  <div class="cmp">compute-bound</div>
+</div>
+<p class="small mute">FLOPs per byte read, log scale. Prefill is shown for a 512-token prompt.</p>
+
+<h3>Intensity of the two phases</h3>
+<p>Take one weight matrix $W\in\mathbb{R}^{D\times D'}$ in fp16, applied to $n$ token vectors. It does $2nDD'$ FLOPs and reads $2DD'$ bytes of weights (activations are small by comparison), so</p>
+$$I\approx n.$$
+<ul>
+<li><b>Prefill:</b> $n=L$, the prompt length. A 512-token prompt has $I\approx512$, well past the ridge. Prefill is compute-bound.</li>
+<li><b>Decode:</b> $n=B$, the number of sequences in the batch. At $B=1$, $I\approx1$. Decode only becomes compute-bound past $B\approx72$.</li>
+</ul>
+<p>Attention in decode doesn't follow this rule. Each sequence reads its own KV cache, and each cached byte feeds only about $h/h_{\text{kv}}$ multiply-adds, so batching doesn't raise attention's intensity. That's why, in the graphic at the top, long contexts keep the reading bar longer than the maths bar.</p>
+</div>
+<div>
+<h3 style="margin-top:0">Where the bytes live on an RTX 3060 Ti</h3>
+<div class="hier">
+<div><b>Host RAM</b><span>PCIe 4.0 ×16</span><span>Python, tokenizer, scheduler. The link to the GPU runs at about 32 GB/s each way, 14× slower than VRAM: reading the weights across it would take about 70 ms per token.</span></div>
+<div><b>GDDR6 (VRAM)</b><span>8 GB, 448 GB/s</span><span>Weights, KV cache, activations. Decode speed is set by this bandwidth.</span></div>
+<div><b>L2 cache</b><span>4 MB, shared</span><span>Far too small for the weights, so each step streams them from VRAM again.</span></div>
+<div><b>Shared memory / L1</b><span>128 KB per SM, 38 SMs</span><span>Programmer-managed scratchpad. FlashAttention keeps its tiles of $Q$, $K$, $V$ here.</span></div>
+<div><b>Registers</b><span>256 KB per SM</span><span>The operands the tensor cores actually consume.</span></div>
+</div>
+<p class="small mute">Specifications as published by NVIDIA for the GA104 chip in the 3060 Ti.</p>
+
+<h3>Kernel launches are a cost too</h3>
+<p>As you saw in exercise 2, the CPU launches each kernel and the GPU runs it asynchronously. A decode step of TinyLlama is a few hundred small kernels: about a dozen per layer, times 22 layers. At a few microseconds of launch overhead each, that's on the order of a millisecond of CPU time against a 5 ms memory-bound step, so Python can become the bottleneck. Engines fix this with <b>CUDA graphs</b>: record the whole decode step's kernel sequence once per batch size, then replay it with a single launch.</p>
+
+<h3>FlashAttention: never build the $T\times T$ matrix</h3>
+<p>Naive attention writes $S$ and $A$ to VRAM, which is $O(T^2)$ traffic. FlashAttention streams $K$ and $V$ through shared memory in blocks and keeps a running softmax for each query row. For each new block of scores $s_j$, with running max $m$ and running sum $\ell$:</p>
+$$m'=\max\!\big(m,\ \max_j s_j\big),\qquad \ell'=e^{m-m'}\,\ell+\sum_j e^{s_j-m'}$$
+<p>and the output accumulator is rescaled by $e^{m-m'}$ in the same way. The result is exact. It matters most for prefill and long contexts; during decode, the bottleneck is reading the cache, and "paged" attention kernels read it from scattered blocks (next section).</p>
+</div>
+</div>
+</div>
+</section>
+
+<!-- DESIGN -->
+<section class="band" id="design">
+<div class="wrap">
+<h2>Engine design: a loop around one forward pass</h2>
+<p>Every engine, from a 300-line teaching one to vLLM, is the same loop. Each iteration, the scheduler picks which sequences run and how many tokens each, the model runner does one forward pass for all of them, the sampler picks one token per sequence, and finished sequences free their memory. Everything else is about making that loop's batch large and its step short.</p>
+
+<figure>
+<svg viewBox="0 0 880 290" role="img" aria-label="Request path through an engine: client, API server, tokenizer, scheduler with KV block manager, model runner on the GPU, sampler, detokenizer, and back to the client as a stream.">
+<defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<rect x="160" y="96" width="150" height="190" fill="none" stroke="currentColor" stroke-dasharray="5 4" stroke-width="1.2"/>
+<text x="170" y="262" font-size="12.5" fill="currentColor">could be your Go</text><text x="170" y="278" font-size="12.5" fill="currentColor">gateway (:8000)</text>
+<rect x="320" y="6" width="556" height="280" fill="none" stroke="currentColor" stroke-dasharray="5 4" stroke-width="1.2"/>
+<text x="866" y="278" text-anchor="end" font-size="12.5" fill="currentColor">Python worker with the GPU (127.0.0.1:8001)</text>
+<g fill="var(--plane)" stroke="currentColor" stroke-width="1.5">
+<rect x="20" y="120" width="110" height="50"/>
+<rect x="180" y="120" width="120" height="50"/>
+<rect x="340" y="120" width="120" height="50"/>
+<rect x="510" y="120" width="130" height="50"/>
+<rect x="510" y="22" width="130" height="50"/>
+<rect x="730" y="120" width="130" height="50" fill="currentColor"/>
+<rect x="730" y="214" width="130" height="50"/>
+<rect x="340" y="214" width="120" height="50"/>
+</g>
+<g font-size="14" font-weight="700" text-anchor="middle" fill="currentColor">
+<text x="75" y="150">Client</text>
+<text x="240" y="150">API server</text>
+<text x="400" y="150">Tokenizer</text>
+<text x="575" y="143">Scheduler</text>
+<text x="575" y="44">KV block</text><text x="575" y="61">manager</text>
+<text x="795" y="143" fill="var(--bg)">Model runner</text>
+<text x="795" y="244">Sampler</text>
+<text x="400" y="244">Detokenizer</text>
+</g>
+<g font-size="12" text-anchor="middle" fill="currentColor">
+<text x="575" y="160">waiting · running</text>
+<text x="795" y="160" fill="var(--bg)">GPU forward pass</text>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#ar2)">
+<line x1="130" y1="132" x2="178" y2="132"/>
+<line x1="180" y1="158" x2="132" y2="158"/>
+<line x1="300" y1="145" x2="338" y2="145"/>
+<line x1="460" y1="145" x2="508" y2="145"/>
+<line x1="640" y1="145" x2="728" y2="145"/>
+<line x1="560" y1="118" x2="560" y2="74"/>
+<line x1="590" y1="74" x2="590" y2="118"/>
+<line x1="795" y1="170" x2="795" y2="212"/>
+<line x1="730" y1="239" x2="462" y2="239"/>
+<path d="M745 214 L640 168"/>
+<path d="M340 230 L300 168"/>
+</g>
+<g font-size="12" fill="currentColor">
+<text x="154" y="124" text-anchor="middle">prompt</text>
+<text x="154" y="178" text-anchor="middle">stream</text>
+<text x="484" y="137" text-anchor="middle">ids</text>
+<text x="684" y="137" text-anchor="middle">batch +</text>
+<text x="684" y="161" text-anchor="middle">block tables</text>
+<text x="554" y="100" text-anchor="end">allocate / free</text>
+<text x="597" y="100">blocks</text>
+<text x="803" y="196">logits</text>
+<text x="596" y="232" text-anchor="middle">next token per sequence</text>
+<text x="690" y="204" text-anchor="end">append, finished?</text>
+<text x="284" y="210" text-anchor="end">text chunk</text>
+</g>
+</svg>
+<figcaption>The inner loop is scheduler → model runner → sampler → scheduler, once per generated token. The dashed boxes show where your planned split puts the process boundary; in a single-process server, as in Prometheus, there is no boundary.</figcaption>
+</figure>
+
+<h3>A trace: three users through the loop</h3>
+<p class="small mute">Invented prompt lengths, to show the order of events.</p>
+<table class="stack">
+<thead><tr><th>Step</th><th>What happens</th><th>State afterwards</th></tr></thead>
+<tbody>
+<tr><td><b>0. Arrive</b></td><td>The API server passes each prompt to the tokenizer, which turns it into token ids. The scheduler queues A (3 tokens), B (5) and C (2), and the block manager reserves cache space for each prompt.</td><td>Waiting: A, B, C. Running: none.</td></tr>
+<tr><td><b>1. Prefill</b></td><td>The scheduler admits all three. The model runner makes one pass over all 10 prompt tokens, filling each user's cache. The sampler picks each user's first new token, and the detokenizer streams the text to them.</td><td>Running: A, B, C. Caches hold 3, 5 and 2 tokens.</td></tr>
+<tr><td><b>2. Decode</b></td><td>The scheduler gives each user one token. The runner feeds in the three tokens just sampled as three rows, each attending to its own user's cache, and appends their $k$ and $v$. The sampler picks three more.</td><td>Caches: 4, 6, 3.</td></tr>
+<tr><td><b>3. Decode</b></td><td>The same again. This time B's sampler returns the end-of-sequence token.</td><td>B is finished: the scheduler frees its cache blocks and removes it. A and C carry on.</td></tr>
+<tr><td><b>4. Decode</b></td><td>The batch is now two rows, A and C, and B's freed memory is available to the next user in the queue.</td><td>Caches: A 6, C 5.</td></tr>
+</tbody>
+</table>
+<p>Each step through the weights serves everyone currently running. In step 4, a waiting user D could take B's place straight away, which is the next idea.</p>
+
+<h3>1. Continuous batching (iteration-level scheduling)</h3>
+<p>Static batching groups requests and runs them until the longest finishes. Short requests leave their slots idle, and new arrivals wait for the whole batch. Continuous batching re-forms the batch at every step: a finished sequence leaves, and a waiting one takes its slot on the next iteration. This works because the step is one token for every sequence, whatever its length.</p>
+<figure>
+<p class="small" style="margin:0 0 4px"><b>Static batching</b>: 4 slots, requests A to G with lengths 5, 12, 3, 8, 6, 4, 5 steps. Done after 18 steps.</p>
+<div class="lanes" id="lanes-s"></div>
+<p class="small" style="margin:14px 0 4px"><b>Continuous batching</b>: same requests. Done after 12 steps.</p>
+<div class="lanes" id="lanes-c"></div>
+<div class="axis"><span>step 0</span><span>step 18</span></div>
+<figcaption>Hatched: a slot holding a finished sequence, so it does work that's thrown away. Prefill is left out to keep the picture simple. Because decode is memory-bound, the extra sequences in each step cost almost nothing.</figcaption>
+</figure>
+<h3>What the scheduler does at every step</h3>
+<ol>
+<li><b>Remove</b> sequences that finished: they produced the end-of-sequence token or hit their maximum length. Their cache blocks are freed.</li>
+<li><b>Admit</b> waiting requests while two things allow it: there's room in the batch, and there's free KV cache memory for the new prompt.</li>
+<li><b>Run</b> the step for everyone now in the batch.</li>
+</ol>
+<p>An idle slot doesn't make a step slower, since the weight read dominates. It's a token you didn't collect, which is why static batching leaves throughput low.</p>
+<p>The memory condition in step 2 is what the next idea, the paged KV cache, is for: a new request needs cache space now, and nobody knows how long its reply will be. A newly admitted request also needs a prefill, a big pass during which the other users wait. Chunked prefill, further down, deals with that.</p>
+
+
+<h3>2. Paged KV cache</h3>
+<div class="grid2">
+<div>
+<p>A sequence's cache grows by one row per token, and nobody knows where it stops. Reserving a contiguous slab sized for the maximum context ($2048\times22\text{ KB}\approx46$ MB) fits only about 120 sequences in 5.6 GB, however short they are, and a slab can't grow in place. Kwon et al. report that earlier systems wasted 60 to 80% of KV memory this way.</p>
+<p>PagedAttention borrows virtual memory. The free VRAM becomes a pool of identical <b>physical blocks</b> of 16 tokens ($16\times22\text{ KB}\approx360$ KB, about 15,500 of them). Each sequence's tokens are cut the same way into <b>logical blocks</b>, and a per-sequence <b>block table</b> maps each logical block to a physical one.</p>
+</div>
+<div>
+<table class="stack">
+<thead><tr><th></th><th>Logical block</th><th>Physical block</th></tr></thead>
+<tbody>
+<tr><td><b>What it is</b></td><td>A sequence's $i$-th run of 16 tokens</td><td>A real 360 KB slot in the VRAM pool</td></tr>
+<tr><td><b>Numbered</b></td><td>0, 1, 2, … within each sequence</td><td>Once for the whole GPU</td></tr>
+<tr><td><b>OS analogue</b></td><td>Virtual page</td><td>Physical frame</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<figure class="pg" id="pg">
+<p class="small mute" style="margin:0 0 10px">Try it: generate tokens for A or B, finish a request, and drag the slider to look up any token.</p>
+<div class="pgbtns">
+<button type="button" data-a="gA">A: generate a token</button>
+<button type="button" data-a="gB">B: generate a token</button>
+<button type="button" data-a="fA">A finishes</button>
+<button type="button" data-a="fB">B finishes</button>
+<button type="button" data-a="r">Reset</button>
+</div>
+<div class="pgctl">
+<span>Look up a token in</span>
+<span class="pgbtns"><button type="button" data-a="wA" aria-pressed="true">A</button><button type="button" data-a="wB" aria-pressed="false">B</button></span>
+<label>Position <input type="range" id="pg-pos" min="0" max="9" value="9" aria-label="Token position"><output id="pg-posv">9</output></label>
+</div>
+<div class="pgread" id="pg-read" aria-live="polite"><p id="pg-look"></p><p id="pg-msg" class="mute"></p></div>
+<div class="grid2" style="gap:18px 40px">
+<div class="pgt">
+<p class="pgh"><i class="sw A"></i><b>A's block table</b></p>
+<table><thead><tr><th>Logical</th><th>Tokens</th><th>Physical</th></tr></thead><tbody id="pg-tA"></tbody></table>
+<p class="pgh" style="margin-top:16px"><i class="sw B"></i><b>B's block table</b></p>
+<table><thead><tr><th>Logical</th><th>Tokens</th><th>Physical</th></tr></thead><tbody id="pg-tB"></tbody></table>
+</div>
+<div>
+<p class="pgh"><b>Physical blocks in VRAM</b></p>
+<div class="pgpool" id="pg-pool"></div>
+</div>
+</div>
+<figcaption>Blocks of 4 tokens to keep the picture small; real engines use 16. The attention kernel does this lookup for every cached token (the "gather"). With 16-token blocks the divide and remainder are a shift and a mask.</figcaption>
+</figure>
+
+<div class="grid2">
+<div>
+<p><b>What it saves.</b> Waste is at most one partly filled block per sequence, and external fragmentation disappears, because any free block fits any request. At 300 tokens per chat the pool holds about 800 sequences instead of 120, and a bigger batch means more users sharing each weight read.</p>
+<p><b>Page size.</b> Bigger blocks mean shorter tables and a cheaper gather but more tail waste; smaller blocks the reverse. vLLM uses 16.</p>
+<p><b>Sharing.</b> Each block has one owner unless prefix caching shares it: two requests with the same leading tokens point their tables at one physical block (refs 2, in the figure). Only full blocks are shared and their contents never change, so nobody writes into one and no copy-on-write is needed.</p>
+</div>
+<figure style="margin-top:30px">
+<svg viewBox="0 0 560 270" role="img" aria-label="Two requests whose first logical block holds the same four tokens both map, through their block tables, to one shared physical block with reference count 2; their second blocks map to separate physical blocks.">
+<defs><marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<g font-size="12.5" fill="currentColor">
+<text x="10" y="28" font-weight="700">Request A</text>
+<text x="10" y="158" font-weight="700">Request B</text>
+<text x="200" y="28" font-weight="700">Block table</text>
+<text x="400" y="28" font-weight="700">Physical blocks in VRAM</text>
+</g>
+<g fill="var(--plane)" stroke="currentColor" stroke-width="1.3">
+<rect x="10" y="40" width="160" height="34"/><rect x="10" y="80" width="160" height="34"/>
+<rect x="10" y="170" width="160" height="34"/><rect x="10" y="210" width="160" height="34"/>
+<rect x="200" y="40" width="80" height="34"/><rect x="200" y="80" width="80" height="34"/>
+<rect x="200" y="170" width="80" height="34"/><rect x="200" y="210" width="80" height="34"/>
+</g>
+<g font-size="12" fill="currentColor">
+<text x="18" y="62">The cat sat on</text><text x="18" y="102">the mat ·  ·</text>
+<text x="18" y="192">The cat sat on</text><text x="18" y="232">a chair ·  ·</text>
+<text x="210" y="62">0 → 5</text><text x="210" y="102">1 → 2</text>
+<text x="210" y="192">0 → 5</text><text x="210" y="232">1 → 7</text>
+</g>
+<g stroke="currentColor" stroke-width="1.3" font-size="12">
+<rect x="400" y="40" width="140" height="24" fill="none"/><text x="410" y="56" fill="currentColor" stroke="none">0 · other</text>
+<rect x="400" y="68" width="140" height="24" fill="none" stroke-dasharray="4 3"/><text x="410" y="84" fill="currentColor" stroke="none">1 · free</text>
+<rect x="400" y="96" width="140" height="24" fill="var(--plane)"/><text x="410" y="112" fill="currentColor" stroke="none">2 · A</text>
+<rect x="400" y="124" width="140" height="24" fill="none" stroke-dasharray="4 3"/><text x="410" y="140" fill="currentColor" stroke="none">3 · free</text>
+<rect x="400" y="152" width="140" height="24" fill="none"/><text x="410" y="168" fill="currentColor" stroke="none">4 · other</text>
+<rect x="400" y="180" width="140" height="24" fill="currentColor"/><text x="410" y="196" fill="var(--bg)" stroke="none" font-weight="700">5 · shared, refs 2</text>
+<rect x="400" y="208" width="140" height="24" fill="none" stroke-dasharray="4 3"/><text x="410" y="224" fill="currentColor" stroke="none">6 · free</text>
+<rect x="400" y="236" width="140" height="24" fill="var(--plane)"/><text x="410" y="252" fill="currentColor" stroke="none">7 · B</text>
+</g>
+<g fill="none" stroke="currentColor" stroke-width="1.2" marker-end="url(#ar3)">
+<line x1="280" y1="57" x2="397" y2="192"/>
+<line x1="280" y1="97" x2="397" y2="108"/>
+<line x1="280" y1="187" x2="397" y2="192"/>
+<line x1="280" y1="227" x2="397" y2="248"/>
+</g>
+</svg>
+<figcaption>Blocks of 4 tokens for the picture; real engines use about 16. Request B's first block has the same tokens as A's, so it reuses physical block 5 instead of recomputing it: prefix caching.</figcaption>
+</figure>
+</div>
+
+<div class="grid2">
+<div>
+<h3>3. Prefix caching</h3>
+<p>Many requests start with the same tokens: a system prompt, a few-shot template, earlier turns of a chat. A full block's K and V depend only on the tokens up to and including it, so a block can be identified by a hash of its tokens chained with its parent's hash. A new request walks its prompt block by block, and every hit is prefill it can skip. vLLM keeps a hash table of blocks; SGLang keeps a radix tree of token sequences. Blocks with no live users stay resident and are evicted, usually LRU, only when memory is needed. This is your dissertation's territory: an online paging problem whose costs differ by page (a long shared prefix is worth more than a one-off block).</p>
+<h3>4. Chunked prefill</h3>
+<p>A long prompt's prefill can take tens of milliseconds, and every decoding user stalls for that step. Chunked prefill caps the number of tokens per step (the "token budget") and splits long prompts across several steps, packing decodes and a prefill chunk into the same forward pass. Decodes are memory-bound and a prefill chunk is compute-bound, so they share a step well. It trades a little time to first token for a steady inter-token latency.</p>
+</div>
+<div>
+<h3>5. Preemption</h3>
+<p>Decode memory grows by one token per sequence per step, so the cache can run out mid-generation. The scheduler then evicts a running sequence (usually the most recent) and either drops its blocks to <b>recompute</b> them later with a prefill, or <b>swaps</b> them to host RAM over PCIe. Recomputing is often cheaper, because prefill is compute-bound and fast.</p>
+<h3>6. Speculative decoding</h3>
+<p>Decode leaves compute idle, so spend it on guessing. A cheap draft (a small model, or n-gram lookup in the prompt) proposes $k$ tokens. The target model checks all of them in one forward pass, which costs about the same as one decode step since it's memory-bound. Draft token $x$, proposed with probability $q(x)$, is accepted with probability $\min\!\big(1,\,p(x)/q(x)\big)$; on rejection, sample from the normalised residual $\max(0,\,p-q)$. The output distribution is exactly the target's. With a per-token acceptance rate $\alpha$, each pass yields on average</p>
+$$\mathbb{E}[\text{tokens per pass}]=\frac{1-\alpha^{k+1}}{1-\alpha}.$$
+<h3>7. Quantisation and parallelism</h3>
+<p>Decode time is roughly bytes read divided by bandwidth, so storing weights in 8 or 4 bits speeds up decode almost in proportion, and an fp8 KV cache doubles how many sequences fit. For models too big for one GPU, tensor parallelism splits each matrix across GPUs (an all-reduce per layer); pipeline parallelism splits the layers. Large deployments also put prefill and decode on separate GPUs ("disaggregation"), since they want different hardware.</p>
+</div>
+</div>
+</div>
+</section>
+
+<!-- CODE -->
+<section class="band alt" id="code">
+<div class="wrap">
+<h2>Code layout: five modules with narrow interfaces</h2>
+<table class="stack">
+<thead><tr><th>Module</th><th>Owns</th><th>Talks to</th></tr></thead>
+<tbody>
+<tr><td><b>API server</b></td><td>HTTP, request validation, streaming responses (server-sent events), cancellation when a client disconnects</td><td>Engine, through an async queue per request</td></tr>
+<tr><td><b>Engine</b></td><td>The step loop; request objects with their state, tokens so far and sampling settings</td><td>Everything below</td></tr>
+<tr><td><b>Scheduler</b></td><td>Waiting and running queues, token budget per step, admission, preemption</td><td>KV block manager</td></tr>
+<tr><td><b>KV block manager</b></td><td>Free list of physical blocks, block tables, reference counts, prefix hash table and eviction</td><td>Scheduler only</td></tr>
+<tr><td><b>Model runner</b></td><td>Weights on the GPU, the KV tensors themselves, building the batch's input tensors, the forward pass, CUDA graphs</td><td>Sampler</td></tr>
+<tr><td><b>Sampler</b></td><td>Temperature, top-$k$, top-$p$, penalties, stop conditions, per sequence</td><td>Engine</td></tr>
+</tbody>
+</table>
+<p>The split that matters most: the scheduler and block manager decide <i>what</i> runs and <i>where</i> its cache lives, using only integers (block ids, token counts). The model runner turns those decisions into tensors. That keeps the policy code testable on a CPU and the GPU code free of policy.</p>
+
+<p>The engine's loop, as a sketch (not runnable):</p>
+<div class="codebox"><button type="button" data-copy="loop">Copy</button>
+<pre><code id="loop">def step(self):
+    plan = self.scheduler.schedule()        # [(seq, n_tokens)], new blocks already allocated
+    if not plan:
+        return
+    logits = self.runner.forward(plan)      # one pass: prefill chunks and decodes together
+    next_ids = self.sampler.sample(logits, [s.params for s, _ in plan])
+    for (seq, n), tok in zip(plan, next_ids):
+        if seq.still_prefilling():          # a partial prefill chunk emits no token
+            continue
+        seq.append(tok)
+        seq.stream.put(self.detok.step(seq))
+        if tok == seq.eos_id or seq.n_generated >= seq.params.max_tokens:
+            self.scheduler.finish(seq)      # frees blocks, or keeps them for prefix reuse
+
+def schedule(self):
+    budget, plan = self.max_tokens_per_step, []
+    for seq in self.running:                # decodes first: 1 token each
+        while not self.kv.can_append(seq):
+            self.preempt(self.running.pop())  # newest goes back to waiting
+        plan.append((seq, 1)); budget -= 1
+    while self.waiting and budget > 0:      # then admit prompts, chunked
+        seq = self.waiting[0]
+        n = min(seq.prompt_left(), budget)
+        if not self.kv.allocate(seq, n):    # prefix hits skip allocation
+            break
+        plan.append((seq, n)); budget -= n
+        if n == seq.prompt_left():
+            self.running.append(self.waiting.popleft())
+    return plan</code></pre></div>
+
+<h3>Where Prometheus sits on this map</h3>
+<p>Prometheus's backend is the zero-engine baseline: its <code>/chat</code> handler calls Hugging Face's <code>model.generate</code> per request. <code>generate</code> does keep a KV cache internally, so it's not quadratic, but:</p>
+<ul>
+<li>there's no scheduler: each request runs its own generation in a FastAPI worker thread, so two concurrent requests take turns on the GPU instead of sharing each read of the weights;</li>
+<li>there's no streaming: the reply comes back only after up to 1,000 tokens, so time to first token equals total time;</li>
+<li>the model is loaded with <code>from_pretrained</code> without a dtype. On transformers versions that default to fp32, that's 4.4 GB of weights and half the decode ceiling;</li>
+<li>the cache is a contiguous tensor per request, owned by <code>generate</code>, so there's nothing to page or share.</li>
+</ul>
+<p>Each of those is a step on the path below.</p>
+</div>
+</section>
+
+<!-- METRICS -->
+<section class="band" id="metrics">
+<div class="wrap">
+<h2>Metrics: latency for each user, throughput for the machine</h2>
+<div class="grid2">
+<div>
+<ul>
+<li><b>Time to first token (TTFT):</b> queueing plus prefill. Grows with prompt length and with how busy the scheduler is.</li>
+<li><b>Inter-token latency (ITL)</b>, also called time per output token: one decode step. Set by bytes per step over bandwidth, plus launch overhead.</li>
+<li><b>End-to-end latency:</b> $\text{TTFT}+(n-1)\cdot\text{ITL}$ for $n$ output tokens.</li>
+<li><b>Throughput:</b> output tokens per second across all users, $B/t_{\text{step}}$ in the graphic at the top.</li>
+<li><b>Goodput:</b> throughput counting only requests that met their latency targets. This is what a scheduler really optimises.</li>
+</ul>
+</div>
+<div>
+<p>Batching trades the first two against the fourth: a bigger batch barely slows each step while memory-bound, then slows it linearly once compute-bound. The memory needed comes from Little's law. With requests arriving at rate $\lambda$ and each staying for time $W$, the mean number in flight is</p>
+$$L=\lambda W.$$
+<p>At 2 requests per second, each generating for 10 s, the engine holds about 20 live sequences. At 1,024 tokens each, that's $20\cdot1024\cdot22.5\text{ KB}\approx0.46$ GB of TinyLlama cache: easy on 8 GB. A 7B model with full multi-head attention needs about 0.5 MB per token instead, and the same load would need 10 GB.</p>
+</div>
+</div>
+</div>
+</section>
+
+<!-- PATH -->
+<section class="band alt" id="path">
+<div class="wrap">
+<h2>Build path: each step adds one idea and one measurement</h2>
+<ol class="steps">
+<li><b>1</b><div><b>Baseline server.</b> One request at a time with <code>model.generate</code>, which is what Prometheus does. Measure TTFT and tokens/s, and compare with the 200 tokens/s ceiling.</div></li>
+<li><b>2</b><div><b>Your own decode loop.</b> Call the model's forward pass yourself, keep <code>past_key_values</code>, sample with your own top-$k$/top-$p$. Now you own the loop.</div></li>
+<li><b>3</b><div><b>Streaming.</b> Send each token as it's sampled, over server-sent events. TTFT becomes visible.</div></li>
+<li><b>4</b><div><b>Static batching.</b> Pad prompts to one length, run them together. Watch total tokens/s rise with batch size while ITL stays flat.</div></li>
+<li><b>5</b><div><b>Continuous batching.</b> A request queue and a step loop that admits and retires sequences every iteration. This is the jump from a server to an engine.</div></li>
+<li><b>6</b><div><b>Paged KV cache.</b> A block manager and block tables. Needs an attention that reads scattered blocks: start with a gather in PyTorch, later a real kernel.</div></li>
+<li><b>7</b><div><b>Prefix caching, chunked prefill, CUDA graphs.</b> Each is a contained change once 5 and 6 exist. Profile before and after each, as in exercise 2.</div></li>
+</ol>
+<p>Steps 1 to 3 are exercise 3 as the README frames it. tinyserve and nano-vLLM are good references for steps 5 to 7.</p>
+</div>
+</section>
+
+<!-- REFS -->
+<section class="band" id="refs">
+<div class="wrap">
+<h2>Reading</h2>
+<ol class="refs">
+<li>Kwon et al., <a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a>, SOSP 2023. The vLLM paper.</li>
+<li>Yu et al., <a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca: A Distributed Serving System for Transformer-Based Generative Models</a>, OSDI 2022. Iteration-level scheduling.</li>
+<li>Dao et al., <a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a>, 2022.</li>
+<li>Leviathan, Kalman and Matias, <a href="https://arxiv.org/abs/2211.17192">Fast Inference from Transformers via Speculative Decoding</a>, ICML 2023.</li>
+<li>Agrawal et al., <a href="https://arxiv.org/abs/2403.02310">Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve</a>, OSDI 2024. Chunked prefill.</li>
+<li>Zheng et al., <a href="https://arxiv.org/abs/2312.07104">SGLang: Efficient Execution of Structured Language Model Programs</a>, 2024. RadixAttention prefix caching.</li>
+<li>Ainslie et al., <a href="https://arxiv.org/abs/2305.13245">GQA: Training Generalized Multi-Query Transformer Models</a>, 2023.</li>
+<li>Williams, Waterman and Patterson, <a href="https://doi.org/10.1145/1498765.1498785">Roofline: An Insightful Visual Performance Model</a>, CACM 2009.</li>
+<li>IBM Technology, <a href="https://www.youtube.com/watch?v=o0gkdZBtwEg">How KV Cache Speeds Up LLMs for Faster AI Models on GPUs</a>. Video on the KV cache.</li>
+<li><a href="https://github.com/priyammaz/tinyserve">tinyserve</a> and <a href="https://github.com/GeeeekExplorer/nano-vllm">nano-vLLM</a>: small, readable engines.</li>
+</ol>
+</div>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
+<script>
+{
+  try {
+    renderMathInElement(document.body, {delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}], throwOnError:false});
+  } catch (e) {}
+
+  const P = 1.1e9, WB = 2.2e9, KVB = 22528, NL = 22, DM = 2048;
+  const BW = 448e9, PK = 32.4e12, CAP = 8 * 1024 ** 3, RES = 0.8e9;
+  const Bs = [1, 2, 4, 8, 16, 32, 64, 128, 256], Ts = [128, 256, 512, 1024, 2048];
+  const el = id => document.getElementById(id);
+  const num = x => Math.round(x).toLocaleString('en-GB');
+  const ms = x => (x >= 10 ? x.toFixed(0) : x >= 1 ? x.toFixed(1) : x.toFixed(2)) + ' ms';
+  const gb = x => (x / 1e9).toFixed(2) + ' GB';
+  const pc = (x, of) => (x / of * 100) + '%';
+
+  const upd = () => {
+    const B = Bs[el('b').value], T = Ts[el('t').value];
+    el('bv').textContent = B; el('tv').textContent = T;
+    const kv = B * T * KVB;
+    const tr = (WB + kv) / BW * 1e3, tm = B * (2 * P + 4 * NL * DM * T) / PK * 1e3;
+    const ts = Math.max(tr, tm), ax = Math.max(20, Math.ceil(ts / 10) * 10);
+    el('r-w').style.width = pc(WB / BW * 1e3, ax);
+    el('r-k').style.width = pc(kv / BW * 1e3, ax);
+    el('r-m').style.width = pc(tm, ax);
+    el('o-rd').textContent = ms(tr);
+    el('o-ma').textContent = ms(tm);
+    el('o-ax').textContent = ax + ' ms';
+    el('o-v').textContent = 'The step takes ' + ms(ts) + ', set by ' + (tr >= tm ? 'reading memory.' : 'the maths.');
+    el('o-tk').textContent = B + (B > 1 ? ' tokens: ' : ' token: ') + num(B / ts * 1e3) + ' tokens/s in total, ' + num(1e3 / ts) + ' per user';
+    el('toks').innerHTML = '<i></i>'.repeat(B);
+
+    const used = WB + kv + RES, tot = Math.max(CAP, used);
+    el('m-w').style.width = pc(WB, tot);
+    el('m-k').style.width = pc(kv, tot);
+    el('m-r').style.width = pc(RES, tot);
+    el('l-k').textContent = 'Hatched: KV cache ' + gb(kv) + ', grows with users and context';
+    const fl = el('l-f');
+    if (used > CAP) { fl.textContent = 'Does not fit: some users would have to wait'; fl.className = 'warn'; }
+    else { fl.textContent = gb(CAP - used) + ' free'; fl.className = ''; }
+  };
+  el('b').addEventListener('input', upd);
+  el('t').addEventListener('input', upd);
+  upd();
+
+  const H = 18;
+  const lanes = {
+    's': [[['A',5,'r'],['',7,'i'],['E',6,'r']], [['B',12,'r'],['F',4,'r'],['',2,'i']], [['C',3,'r'],['',9,'i'],['G',5,'r'],['',1,'i']], [['D',8,'r'],['',4,'i'],['',6,'e']]],
+    'c': [[['A',5,'r'],['E',6,'r'],['',7,'e']], [['B',12,'r'],['',6,'e']], [['C',3,'r'],['F',4,'r'],['G',5,'r'],['',6,'e']], [['D',8,'r'],['',10,'e']]]
+  };
+  for (const k in lanes) {
+    el('lanes-' + k).innerHTML = lanes[k].map(row =>
+      '<div class="lane">' + row.map(([n, w, c]) => '<span class="' + c + '" style="width:' + (w / H * 100) + '%">' + n + '</span>').join('') + '</div>'
+    ).join('');
+  }
+
+  {
+    const BS = 4, NB = 16;
+    const fresh = () => ({A: {t: [7, 2, 11], n: 10}, B: {t: [3, 9, 5, 14], n: 14}});
+    let S = fresh(), who = 'A', pos = 9, msg = 'Press a button, or drag the slider.';
+    const m = s => '$' + s + '$';
+    const tex = e => { try { renderMathInElement(e, {delimiters: [{left: '$', right: '$', display: false}], throwOnError: false}); } catch (x) {} };
+    const freeBlocks = () => { const u = new Set([...S.A.t, ...S.B.t]); return Array.from({length: NB}, (_, i) => i).filter(i => !u.has(i)); };
+    const grow = u => {
+      const s = S[u];
+      if (s.n % BS === 0) {
+        const f = freeBlocks();
+        if (!f.length) { msg = 'The pool is full, so ' + u + ' can\u2019t grow. A real engine would preempt a sequence here.'; return; }
+        const p = f[Math.floor(Math.random() * f.length)];
+        s.t.push(p);
+        msg = u + '\u2019s last block was full, so the allocator took free physical block ' + p + ' and appended it to ' + u + '\u2019s table. Nothing was copied or moved.';
+      } else msg = u + ' got token ' + s.n + ' in its current block, so nothing was allocated.';
+      s.n++;
+      if (u === who) pos = s.n - 1;
+    };
+    const finish = u => {
+      const k = S[u].t.length;
+      msg = u + ' finished: its ' + k + ' block' + (k === 1 ? '' : 's') + ' went back to the pool, where any request can reuse them.';
+      S[u] = {t: [], n: 0};
+      if (u === who) pos = 0;
+    };
+    const render = () => {
+      const s = S[who], top = Math.max(0, s.n - 1);
+      pos = Math.min(pos, top);
+      const sl = el('pg-pos');
+      sl.max = top; sl.value = pos; sl.disabled = s.n === 0;
+      el('pg-posv').textContent = s.n ? pos : '\u2013';
+      const lb = Math.floor(pos / BS), off = pos % BS, hit = s.n ? s.t[lb] : -1;
+      for (const u of ['A', 'B']) {
+        const st = S[u];
+        el('pg-t' + u).innerHTML = st.t.map((p, i) => {
+          const lo = i * BS, hi = Math.min(st.n, lo + BS) - 1;
+          return '<tr' + (u === who && i === lb ? ' class="hl"' : '') + '><td>' + i + '</td><td>' + lo + '\u2013' + hi + '</td><td>' + p + '</td></tr>';
+        }).join('') || '<tr><td colspan="3" class="mute">empty: no blocks held</td></tr>';
+      }
+      const own = {};
+      for (const u of ['A', 'B']) S[u].t.forEach((p, j) => { own[p] = {u, filled: Math.min(BS, S[u].n - j * BS)}; });
+      let h = '';
+      for (let p = 0; p < NB; p++) {
+        const o = own[p];
+        h += '<div class="pgc ' + (o ? o.u : 'F') + (p === hit ? ' sel' : '') + '"><div><b>' + p + '</b><span>' + (o ? o.u : 'free') + '</span></div><div class="sl">' +
+          [0, 1, 2, 3].map(k => '<i class="' + (o && k < o.filled ? 'u' : '') + (p === hit && k === off ? ' hl' : '') + '"></i>').join('') + '</div></div>';
+      }
+      el('pg-pool').innerHTML = h;
+      el('pg-look').innerHTML = s.n
+        ? who + ', token ' + pos + ': ' + m('\\lfloor ' + pos + '/' + BS + '\\rfloor=' + lb) + ' is the logical block and ' + m(pos + '\\bmod ' + BS + '=' + off) + ' is the slot. The table sends logical block ' + lb + ' to physical block <b>' + hit + '</b>, so the entry is slot ' + off + ' of block ' + hit + '.'
+        : who + ' holds no tokens or blocks. Generate one.';
+      el('pg-msg').textContent = msg;
+      for (const u of ['A', 'B']) document.querySelector('[data-a="w' + u + '"]').setAttribute('aria-pressed', who === u);
+      tex(el('pg-look'));
+    };
+    el('pg').addEventListener('click', e => {
+      const b = e.target.closest('[data-a]');
+      if (!b) return;
+      const a = b.dataset.a;
+      if (a === 'gA' || a === 'gB') grow(a[1]);
+      else if (a === 'fA' || a === 'fB') finish(a[1]);
+      else if (a === 'wA' || a === 'wB') { who = a[1]; pos = Math.min(pos, Math.max(0, S[who].n - 1)); }
+      else { S = fresh(); who = 'A'; pos = 9; msg = 'Back to the start.'; }
+      render();
+    });
+    el('pg-pos').addEventListener('input', e => { pos = +e.target.value; render(); });
+    render();
+  }
+
+  for (const b of document.querySelectorAll('[data-copy]')) {
+    b.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(el(b.dataset.copy).textContent); b.textContent = 'Copied'; }
+      catch (e) { b.textContent = 'Copy failed'; }
+      setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+    });
+  }
+}
+</script>
+</body>
+</html>
