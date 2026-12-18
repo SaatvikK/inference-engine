@@ -17,9 +17,16 @@ Standalone copy of `inf-engine/` from `learning-ml-systems`.
 
 ## Run
 
+A `venv/` (Python 3.12, torch 2.15.0+cu132) is already built in this directory and is gitignored. Rebuild it with:
+
 ```bash
-pip install -r requirements.txt
-python api.py
+uv venv --python 3.12 venv && uv pip install --python venv/bin/python -r requirements.txt
+```
+
+Then:
+
+```bash
+./venv/bin/python api.py
 ```
 
 ```bash
