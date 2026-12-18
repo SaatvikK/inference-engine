@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 venv/
+CLAUDE.md
 # 269 MB, over GitHub's 100 MB per-file limit
 model/*.safetensors
