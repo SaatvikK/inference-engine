@@ -1,7 +1,7 @@
 """Command-line client for the inference engine's /chat endpoint.
 
-Interactive:  ./venv/bin/python cli/chat.py
-One message:  ./venv/bin/python cli/chat.py "hello there"
+Interactive:  ./venv/bin/python cli.py
+One message:  ./venv/bin/python cli.py "hello there"
 """
 import argparse
 import json

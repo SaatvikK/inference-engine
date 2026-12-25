@@ -65,9 +65,3 @@ class StaticBatcher:
         break
 
     return retJSON(True, reason = "ok", data = req)
-
-
-
-class Scheduler:
-  def __init__(self, batchSize):
-    pass
