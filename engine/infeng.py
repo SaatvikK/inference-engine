@@ -1,4 +1,4 @@
-from transformers import AutoTokenizer, AutoModelForCausalLM
+import transformers as hf
 import torch
 
 class InferenceEngine():
@@ -9,9 +9,9 @@ class InferenceEngine():
   
   def loadModel(self):
     try:
-      self.tokeniser = AutoTokenizer.from_pretrained(self.MODEL_PATH, local_files_only=True, trust_remote_code=False)
+      self.tokeniser = hf.AutoTokenizer.from_pretrained(self.MODEL_PATH, local_files_only=True, trust_remote_code=False)
 
-      self.model = AutoModelForCausalLM.from_pretrained(self.MODEL_PATH, local_files_only=True, trust_remote_code=False)
+      self.model = hf.AutoModelForCausalLM.from_pretrained(self.MODEL_PATH, local_files_only=True, trust_remote_code=False)
 
       self.model.eval() ## why do we not collect outputs???
 
@@ -31,14 +31,14 @@ class InferenceEngine():
       print(res)
       return False, res
 
-  def engine(self, msg):
+  def engine(self, convo):
     # tokeniser
     # model pass
     # detokeniser
     # return
 
     try:
-      inps, inLen = self.tokenise(msg)
+      inps, inLen = self.tokenise(convo)
       genIDs = self.modelRunner(inps, inLen)
       out = self.detokenise(genIDs)
 
@@ -49,8 +49,14 @@ class InferenceEngine():
       print(res)
       return False, res
 
-  def tokenise(self, msg):
-    inputs = self.tokeniser(msg, return_tensors = "pt").to(self.DEVICE)
+  def tokenise(self, convo):
+    inputs = self.tokeniser.apply_chat_template(
+      convo, add_generation_prompt = True, return_tensors = "pt",
+      tokenize = True, return_dict = True
+    ).to(self.DEVICE)
+    #inputs = self.tokeniser(msg, return_tensors = "pt").to(self.DEVICE)
+    print(self.tokeniser.decode(inputs["input_ids"][0]))
+
     inputLen = inputs["input_ids"].shape[1]
 
     return inputs, inputLen

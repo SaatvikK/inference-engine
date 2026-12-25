@@ -486,7 +486,7 @@ $$m'=\max\!\big(m,\ \max_j s_j\big),\qquad \ell'=e^{m-m'}\,\ell+\sum_j e^{s_j-m'
 <p class="small" style="margin:14px 0 4px"><b>Continuous batching</b>: same requests. Done after 12 steps.</p>
 <div class="lanes" id="lanes-c"></div>
 <div class="axis"><span>step 0</span><span>step 18</span></div>
-<figcaption>Hatched: a slot holding a finished sequence, so it does work that's thrown away. Prefill is left out to keep the picture simple. Because decode is memory-bound, the extra sequences in each step cost almost nothing.</figcaption>
+<figcaption>Hatched: a slot holding a finished sequence, so it does work that's thrown away. Each bar is one request, and its length is the number of reply tokens. A request's prompt is the whole conversation so far plus the new message, not just the new message; prefilling it is left out to keep the picture simple. Because decode is memory-bound, the extra sequences in each step cost almost nothing.</figcaption>
 </figure>
 <h3>What the scheduler does at every step</h3>
 <ol>

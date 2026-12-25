@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+import pydantic as pyd
 import infeng
 import sys
 
@@ -8,8 +8,16 @@ app = FastAPI()
 ie = infeng.InferenceEngine("./model")
 result, resp = ie.loadModel()
 
-class ChatRequest(BaseModel):
-  msg: str
+class Message(pyd.BaseModel):
+  role: str
+  content: str
+  #project: str = "None"
+
+class ChatRequest(pyd.BaseModel):
+  #model: str
+  messages: list[Message] = pyd.Field(default_factory = list)
+  #stream: bool = False
+
 
 @app.post("/chat")
 def chat(req: ChatRequest):
@@ -17,9 +25,12 @@ def chat(req: ChatRequest):
     return JSONResponse(content = {"error": resp}, status_code = 503)
 
   try: 
-    msg = req.msg
+    convo = []
+    for msg in req.messages:
+      convo.append({"role": msg.role, "content": msg.content})
+
     # engine pass
-    res, responseText = ie.engine(msg)
+    res, responseText = ie.engine(convo)
     key = "response" if res == True else "error"
     code = 200 if res == True else 503
     return JSONResponse(content = {key: responseText}, status_code = code)
